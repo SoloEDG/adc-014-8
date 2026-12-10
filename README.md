@@ -19,3 +19,16 @@ C++20、AArch64 NEON（其他架构使用标量回退）、POSIX 守卫页，无
 
 `reduce_many` 增加同一底层数组上的多视图顺序调用，逐视图核对边界和返回结果；当前不支持输入输出重叠写回或并行批量任务。
 `make batch-bench` 对 128 个重叠视图核对双精度参考后测量批量耗时。
+
+## 步长视图归约（strided reduction）
+
+模型输出的列以 `data[offset + i * stride]` 访问，不是连续 `span`，因此不能直接交给只接受连续视图的 `scalar_tail` / `masked_tail` / `segmented_tail`。`src/strided.cpp` 提供：
+
+- `StridedView{offset, length, stride}` 与结果类型 `StridedReduction{sum, first_illegal}`；`stride == 0` 抛 `invalid_argument`，空列的 `first_illegal == 0`。
+- `reference_strided`：逐元素、先边界判定再解引用的合法访问参考，返回前缀和与首个非法元素的逻辑下标（全合法时等于 `length`）。
+- `reduce_strided`：利用 `offset + i*stride` 单调的性质，末元素合法即全视图合法，常见全合法路径只做一次末位置判定、无逐元素边界检查；非法描述符才扫描一次确定 `first_illegal`，然后只归约合法前缀。stride 为 1 时走连续 SIMD 路径（尾段仍是逐 lane 单 float 加载），其余步长用单 float 标量步进——**每条加载指令只触碰一个已验证地址，绝不发出会跨入相邻列或 PROT_NONE 页的整向量读取**。按逻辑顺序累加进 double，结果与参考位级一致（不是仅容差内一致），且零额外堆驻留。
+- `reduce_strided_packed`：对照路径，先收集到**一个**连续重排副本（额外驻留的上限），再复用 `segmented_tail`；结果在项目容差 `1e-4 + 1e-5*|ref|` 内，`first_illegal` 仍与参考完全一致。
+- `reduce_strided_many`：同一底层数组上的多列视图批量接口；调用间不共享任何可变状态，可交错使用、可在调用间更换步长而不互相污染。
+
+`src/strided_guard.cpp`（仅链入测试二进制）的守卫页夹具覆盖：短步长（1/2/3/5）下尾元素逐位置贴近不可读页、贴边界空列、超长视图的首个非法位置、跨页大跨步，以及可读页-PROT_NONE-可读页布局中的多列交错调用。另用独立探针确认：同位置的 16 字节整向量加载必然 SIGSEGV，而逐单 float 加载安全。`make strided-bench` 先逐条核对参考（快速路径要求位级相等、重排路径按容差），再比较三条路径在不同长度、步长、偏移下的耗时；当前实测 stride=1 长数组约 4 倍于参考提速，stride 2/16 约 8%–20% 提速，重排路径因额外拷贝稳定慢于零拷贝路径。
+
